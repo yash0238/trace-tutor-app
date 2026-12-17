@@ -1,0 +1,21 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+streamlit==1.59.2
+torch==2.9.0+cpu
+transformers==5.19.0
+tokenizers==0.23.2
+sentence-transformers==6.1.0
+numpy==2.2.6
+scipy==1.16.2
+scikit-learn==1.7.0
+pandas==2.3.3
+rank-bm25==0.2.2
+faiss-cpu==1.15.1
+pydantic==2.12.5
+PyYAML==6.0.2
+networkx==3.5
+pymupdf==1.28.2
+pillow==11.3.0
+matplotlib==3.10.6
+seaborn==0.13.2
+requests>=2.31
+pytesseract==0.3.13
