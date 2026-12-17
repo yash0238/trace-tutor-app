@@ -16,7 +16,8 @@ Secrets (share.streamlit.io → app → Settings → Secrets):
 ```toml
 LLM_PROVIDER = "groq"
 LLM_MODEL = "qwen/qwen3.8-27b"
-LLM_VERIFIER_MODEL = "qwen/qwen3.8-27b"
+LLM_VERIFIER_MODEL = "openai/gpt-oss-20b"
+LLM_FALLBACK_MODELS = "openai/gpt-oss-120b,openai/gpt-oss-20b"
 GROQ_API_KEY = "<your key>"
 TRACE_TUTOR_PIN = "<pin for visitors>"
 ```

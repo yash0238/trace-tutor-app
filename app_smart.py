@@ -483,12 +483,18 @@ def sidebar(p: dict):
         c1.button("🧹 New chat", key="new_chat", width="stretch", on_click=_new_chat)
         c2.button("🚪 Switch", key="switch_student", width="stretch", help="Switch student",
                   on_click=_switch_student)
+        st.button("📊 Research dashboard", key="open_research", width="stretch", type="primary",
+                  help="Research question, ablations, experiments, findings", on_click=_open_research)
         if not textbook_forced() and engine_ok():
             st.radio("Answer style", ["explain", "textbook"], key="answer_mode", horizontal=True,
                      format_func=lambda m: {"explain": "🧠 Explain", "textbook": "📖 Textbook only"}[m],
                      help="Textbook only = exact sentences from NCERT, no AI writing")
         else:
             st.caption("📖 Textbook-only mode: every answer is quoted straight from NCERT.")
+
+
+def _open_research():
+    st.session_state.page = "📊 Research"
 
 
 def _set_grade():
@@ -620,6 +626,11 @@ def answer_question(tutor, p: dict, text: str, display: str, forced=None, topic=
         hint.empty()
         if isinstance(full, list):
             full = "".join(str(x) for x in full)
+        if "couldn't reach my thinking engine" in full and result["evidence"]:
+            # Engine down or daily limit reached: fall back to verbatim textbook sentences.
+            full = tutor.extract_answer(text, result["evidence"])
+            st.markdown(full)
+            result["extractive"] = result["nocache"] = True
         result = tutor.finish(result, full)
 
     ev = result["evidence"]
@@ -953,51 +964,223 @@ F -> Q [label="topic"]; Q -> K [label="score"]; K -> PO; KG -> PO; PO -> Q [labe
 }"""
 
 
-def project_page():
-    st.markdown("### 🏗️ About TRACE-Tutor — architecture, plan & findings")
-    st.markdown("**TRACE** = *Textbook-grounded Retrieval, Adaptive Cognitive Evaluation*. A tutor for NCERT "
-                "Grades 3-8 whose answers come only from the textbook, and which measures and grows each "
-                "student's thinking level.")
-    st.markdown("#### Architecture")
-    st.graphviz_chart(ARCH_DOT, width="stretch")
-    st.markdown("#### Plan")
-    st.markdown(
-        "| Phase | What | Status |\n|---|---|---|\n"
-        "| 1 | NCERT corpus (Maths + Science, Gr 3-8) → 4,206 evidence bundles | ✅ done |\n"
-        "| 2 | Grounded RAG: hybrid retrieval, rerank, PS-Evidence selection, faithfulness gate | ✅ done |\n"
-        "| 3 | Child-friendly app: XP, badges, streaks, quizzes, read-aloud | ✅ done |\n"
-        "| 4 | Multimodal: text + photo + voice in one message; picture (diagram) answers | ✅ done |\n"
-        "| 5 | Cognitive-level testing loop (Bloom × BKT × knowledge graph) | ✅ done |\n"
-        "| 6 | Real-data knowledge tracing + synthetic students (simulator vs GAN) | ✅ done |\n"
-        "| 7 | Pilot with real students (pre/post test), human rating of question levels | ⏳ next |\n"
-        "| 8 | Pre-primary (age 3-6) play-based version, Holistic Progress Card mapping | 🔭 future |")
-    st.markdown("#### Findings so far")
-    st.markdown(
-        "- **Answer accuracy (16 in-scope questions):** 16/16 correct, subject detected 16/16; "
-        "3/3 out-of-syllabus questions politely declined.\n"
-        "- **Model choice:** phi3 most accurate locally (llama3.2 15/16 with one unsafe answer, qwen2.5 7/16); "
-        "hosted model adds richer teaching structure on the same evidence.\n"
-        "- **Quizzes:** cross-model verification rejects flawed questions; every quiz that passed was correct.\n"
-        "- **Research gap (literature review):** no published adaptive system tracks Bloom-level mastery over a "
-        "prerequisite graph on NCERT content; no AI-tutor trials below secondary school.")
-    rp = ROOT / "data/cognitive/results.json"
-    if rp.exists():
-        r = json.loads(rp.read_text())
-        st.markdown("#### Knowledge tracing & synthetic students (real ASSISTments data)")
-        rows = [f"| {k} | {d['students_train']} | {d['answers_train']:,} | {d['bkt_test']['auc']:.3f} |"
-                for k, d in r["datasets"].items()]
-        st.markdown("| Dataset | Students | Answers | BKT test AUC |\n|---|---|---|---|\n" + "\n".join(rows))
-        f = r["fidelity"]
-        st.markdown("| Synthetic source | Learning-curve error ↓ | Discriminator acc (0.5 ideal) | Train-synthetic→test-real AUC ↑ |\n"
-                    "|---|---|---|---|\n"
-                    f"| BKT simulator | {f['bkt_simulator']['learning_curve_mae']:.3f} | {f['bkt_simulator']['discriminator_accuracy']:.3f} | {f['tstr_auc']['bkt_simulator']:.3f} |\n"
-                    f"| Sequence GAN | {f['gan']['learning_curve_mae']:.3f} | {f['gan']['discriminator_accuracy']:.3f} | {f['tstr_auc']['gan']:.3f} |")
-        g = r["policy"].get("grade_5", {})
-        if g:
-            st.markdown("| Policy (simulated, 40 questions) | True mastery gain ↑ | Estimate error ↓ |\n|---|---|---|\n"
-                        + "\n".join(f"| {k} | {g[k]['true_mastery_gain']:.3f} | {g[k]['estimate_error']:.3f} |"
-                                    for k in ("adaptive", "fixed_order", "random")))
-        st.caption("Simulation evidence only — it shows the loop works as designed; a real-student pilot is the next step.")
+def _rjson(name):
+    fp = ROOT / "data" / name
+    try:
+        return json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+ABL_NAMES = {"B0": "Closed-book LLM", "B1": "BM25 top-3", "A1": "Hybrid (BM25+dense, RRF)",
+             "A2": "Hybrid + rerank", "FULL": "Full TRACE (+selector, neighbours)", "EXT": "Textbook-only (no LLM)"}
+
+
+def _ablation_from_checkpoint():
+    """Summarise a still-running ablation from its per-question checkpoint."""
+    fp = ROOT / "data/research/ablation_rows.jsonl"
+    if not fp.exists():
+        return None
+    rows = {v: [] for v in ABL_NAMES}
+    for line in fp.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            r = json.loads(line)
+            rows.setdefault(r["variant"], []).append(r)
+    ids = set.intersection(*[{r["id"] for r in rs} for rs in rows.values()]) if all(rows.values()) else set()
+    if not ids:
+        return None
+    summary = {}
+    for v, rs in rows.items():
+        rs = [r for r in rs if r["id"] in ids]
+        ins, oos = [r for r in rs if r["in_scope"]], [r for r in rs if not r["in_scope"]]
+        ans = [r for r in ins if not r["refused"]]
+        summary[v] = {"name": ABL_NAMES.get(v, v),
+                      "correct_pct": 100 * sum(r["correct"] for r in ins) / max(len(ins), 1),
+                      "answered_pct": 100 * len(ans) / max(len(ins), 1),
+                      "support_pct": 100 * (sum(r["support"] for r in ans) / len(ans) if ans and v != "B0" else 0),
+                      "declined_oos_pct": 100 * sum(r["refused"] for r in oos) / max(len(oos), 1),
+                      "latency_s": sum(r["latency"] for r in rs) / max(len(rs), 1)}
+        rows[v] = rs
+    first = next(iter(rows.values()))
+    return {"model": "ollama:phi3 (run in progress)", "judge": "openai/gpt-oss-120b",
+            "n_in_scope": sum(r["in_scope"] for r in first), "n_out_of_scope": sum(not r["in_scope"] for r in first),
+            "summary": summary, "rows": rows}
+
+
+def research_dashboard():
+    import pandas as pd
+    st.markdown("### 📊 Research Dashboard")
+    st.caption("Everything behind TRACE-Tutor: question, architecture, literature, ablations, "
+               "cognitive-testing experiments, findings and limitations. All numbers are produced by scripts in this repo.")
+    abl, cog, loc = _rjson("research/ablations.json"), _rjson("cognitive/results.json"), _rjson("research/local_models.json")
+    if not abl:
+        abl = _ablation_from_checkpoint()
+
+    # headline metrics
+    k = st.columns(4)
+    if abl:
+        f = abl["summary"]["FULL"]
+        k[0].metric("Full TRACE correct", f"{f['correct_pct']:.0f}%",
+                    f"{f['correct_pct'] - abl['summary']['B0']['correct_pct']:+.0f} vs LLM alone")
+        k[1].metric("Off-syllabus declined", f"{f['declined_oos_pct']:.0f}%",
+                    f"{f['declined_oos_pct'] - abl['summary']['B0']['declined_oos_pct']:+.0f} vs LLM alone")
+        k[2].metric("Textbook support", f"{f['support_pct']:.0f}%")
+    if cog:
+        pol = cog["policy"]["grade_5"]
+        k[3].metric("Adaptive loop: estimate error", f"{pol['adaptive']['estimate_error']:.2f}",
+                    f"{pol['adaptive']['estimate_error'] - pol['fixed_order']['estimate_error']:+.2f} vs fixed",
+                    delta_color="inverse")
+
+    t = st.tabs(["🎯 Overview", "📚 Literature", "🧪 RAG ablations", "🧠 Cognitive testing",
+                 "🤖 Models", "✅ Findings & limits"])
+
+    with t[0]:
+        st.markdown("#### Research questions")
+        st.markdown(
+            "1. **Grounding:** can a tutor for NCERT Grades 3-8 answer *only* from the textbook — correctly, "
+            "age-appropriately, and refuse what the syllabus does not cover?\n"
+            "2. **Cognitive-level testing:** can it measure each student's thinking level per topic "
+            "(Bloom: remember → understand → apply → analyse) and adapt — counter-questions when right, "
+            "explanation + retry when wrong, prerequisite when stuck?\n"
+            "3. **Data:** without real students yet, can real public learning data plus synthetic students "
+            "(simulator vs GAN) evaluate the loop credibly?")
+        st.markdown("#### Contributions")
+        st.markdown(
+            "- Textbook-grounded RAG pipeline with PS-Evidence selection, neighbour expansion and a semantic faithfulness gate\n"
+            "- Two answer modes: generative (evidence-only) and fully extractive (no LLM)\n"
+            "- Bloom-level × BKT mastery over an NCERT prerequisite graph, with an explainable adaptive policy\n"
+            "- Bloom-level parameters fitted from ~890k real student answers (ASSISTments)\n"
+            "- Synthetic-student comparison: interpretable BKT simulator vs sequence GAN, scored on held-out real data\n"
+            "- Child-facing app: multimodal input, picture answers, gamification, learning map")
+        st.markdown("#### Architecture")
+        st.graphviz_chart(ARCH_DOT, width="stretch")
+        st.markdown("#### Plan")
+        st.markdown(
+            "| Phase | What | Status |\n|---|---|---|\n"
+            "| 1 | NCERT corpus (Maths + Science, Gr 3-8) → 4,206 evidence bundles | ✅ |\n"
+            "| 2 | Grounded RAG + faithfulness gate | ✅ |\n"
+            "| 3 | Child app: XP, badges, streaks, quizzes, read-aloud | ✅ |\n"
+            "| 4 | Multimodal input (text + photo + voice), picture answers | ✅ |\n"
+            "| 5 | Cognitive-level testing loop + learning map | ✅ |\n"
+            "| 6 | Real-data knowledge tracing, synthetic students, ablations | ✅ |\n"
+            "| 7 | Pilot with real students (pre/post), human rating of question levels | ⏳ next |\n"
+            "| 8 | Pre-primary (3-6 yrs) play-based version, Holistic Progress Card mapping | 🔭 future |")
+
+    with t[1]:
+        st.markdown("#### What research already exists — and the gap")
+        st.markdown(
+            "| Area | State of the art | Gap TRACE targets |\n|---|---|---|\n"
+            "| Adaptive testing for young children | Single-skill CATs (vocabulary, early literacy, motor); picture/audio tablet tests reliable | No adaptive test by **cognitive level** for under-8s |\n"
+            "| Knowledge tracing & mastery | BKT (1994), DKT (2015), graph KT, ALEKS; field gains ≈0.1-0.2 SD | Mastery tracked per **Bloom level**, not just per skill |\n"
+            "| LLM question generation | Can target Bloom levels incl. NCERT (Maity 2024); weaker at high levels | Generation **grounded in textbook + cross-model verified** |\n"
+            "| Socratic AI tutors | Plain GPT-4 harmed exam scores (−17%); guarded tutors help (Bastani, PNAS 2025) | Counter-question loop for **school children**, none tested below secondary |\n"
+            "| India | Mindspark +0.37 SD maths (AER 2019); TaRL; NCERT QA datasets | No NCERT tutor that **assesses cognitive level** and adapts |")
+        st.caption("Novelty is the combination: textbook-grounded answers + Bloom-level mastery over a prerequisite graph "
+                   "+ counter-question loop, on NCERT. Claims worded 'to our knowledge'.")
+        lit = ROOT / "data/research/literature_review.md"
+        if lit.exists():
+            txt = lit.read_text(encoding="utf-8")
+            st.download_button("⬇️ Download full literature review (with citations)", txt,
+                               file_name="TRACE_literature_review.md")
+            with st.expander("Read the full literature review"):
+                st.markdown(txt)
+
+    with t[2]:
+        st.markdown("#### Which parts of the pipeline matter?")
+        if not abl:
+            st.info("Run `python scripts/run_rag_ablations.py` to produce ablation results.")
+        else:
+            st.caption(f"{abl['n_in_scope']} in-syllabus + {abl['n_out_of_scope']} out-of-syllabus questions · "
+                       f"answer model `{abl['model']}` · independent judge `{abl['judge']}`")
+            df = pd.DataFrame([{"Variant": f"{v} · {d['name']}", "Correct %": d["correct_pct"],
+                                "Answered %": d["answered_pct"], "Textbook support %": d["support_pct"],
+                                "Off-syllabus declined %": d["declined_oos_pct"], "Latency (s)": d["latency_s"]}
+                               for v, d in abl["summary"].items()])
+            st.dataframe(df.round(1), hide_index=True, width="stretch")
+            c1, c2 = st.columns(2)
+            c1.markdown("**Correct answers (%)**")
+            c1.bar_chart(df.set_index("Variant")["Correct %"], horizontal=True)
+            c2.markdown("**Off-syllabus questions declined (%)**")
+            c2.bar_chart(df.set_index("Variant")["Off-syllabus declined %"], horizontal=True)
+            st.markdown("**Textbook support of answers (%)** — share of sentences backed by retrieved pages")
+            st.bar_chart(df.set_index("Variant")["Textbook support %"], horizontal=True)
+            with st.expander("Per-question results"):
+                v = st.selectbox("Variant", list(abl["rows"]), format_func=lambda x: f"{x} · {abl['summary'][x]['name']}")
+                st.dataframe(pd.DataFrame(abl["rows"][v])[["q", "in_scope", "grade", "subject", "refused",
+                                                           "correct", "support", "latency"]].round(2),
+                             hide_index=True, width="stretch")
+
+    with t[3]:
+        if not cog:
+            st.info("Run `python scripts/run_cognitive_experiments.py`.")
+        else:
+            st.markdown("#### 1 · Knowledge tracing on real student data")
+            st.dataframe(pd.DataFrame([{"Dataset": k_, "Students": d["students_train"], "Answers": d["answers_train"],
+                                        "Skills": d["skills_fitted"], "Test AUC": d["bkt_test"]["auc"],
+                                        "RMSE": d["bkt_test"]["rmse"], "Accuracy": d["bkt_test"]["accuracy"]}
+                                       for k_, d in cog["datasets"].items()]).round(3), hide_index=True, width="stretch")
+            st.markdown("#### 2 · Bloom-level parameters (from real skill difficulty)")
+            lv = pd.DataFrame(cog["level_params"]).T[["mean_correct", "p_init", "p_learn", "p_guess", "p_slip"]]
+            st.bar_chart(lv[["mean_correct", "p_init", "p_learn"]], stack=False)
+            st.caption("Assumption to validate with children: higher Bloom level behaves like a harder skill.")
+            st.markdown("#### 3 · Synthetic students: simulator vs GAN (vs held-out real data)")
+            f = cog["fidelity"]
+            fd = pd.DataFrame({n: {"Accuracy gap ↓": f[k_]["accuracy_gap"], "Learning-curve error ↓": f[k_]["learning_curve_mae"],
+                                   "Discriminator acc (0.5 ideal)": f[k_]["discriminator_accuracy"],
+                                   "Train-synthetic → test-real AUC ↑": f["tstr_auc"]["real_train" if k_ == "real_vs_real(train)" else k_]}
+                               for n, k_ in [("Real data (reference)", "real_vs_real(train)"),
+                                             ("BKT simulator", "bkt_simulator"), ("Sequence GAN", "gan")]}).T
+            st.dataframe(fd.round(3), width="stretch")
+            gl = pd.DataFrame(f["gan_training_log"]).set_index("step")
+            st.markdown("GAN training (WGAN-GP losses)")
+            st.line_chart(gl)
+            st.markdown("#### 4 · Adaptive loop vs fixed and random quizzing (300 simulated students × 40 questions)")
+            for g, d in cog["policy"].items():
+                pdf = pd.DataFrame({p_: {"True mastery gain ↑": d[p_]["true_mastery_gain"],
+                                         "Estimate error ↓": d[p_]["estimate_error"]}
+                                    for p_ in ("adaptive", "fixed_order", "random")}).T
+                st.markdown(f"**{g.replace('_', ' ').title()}**")
+                c1, c2 = st.columns(2)
+                c1.bar_chart(pdf["True mastery gain ↑"])
+                c2.bar_chart(pdf["Estimate error ↓"])
+            st.caption("Simulation evidence: shows the loop behaves as designed, not that children learn more.")
+
+    with t[4]:
+        st.markdown("#### Answer models")
+        if loc:
+            st.dataframe(pd.DataFrame(loc["models"]), hide_index=True, width="stretch")
+            st.caption(loc["note"] + f" · phi3 median first word {loc['phi3_latency']['median_first_word_s']}s, "
+                       f"total {loc['phi3_latency']['median_total_s']}s")
+        st.markdown("- **Local (offline):** phi3 answers, llama3.2 independently verifies quiz questions.\n"
+                    "- **Hosted (deployed link):** an open-weights model (Qwen) via Groq, fed only the selected NCERT "
+                    "evidence; same faithfulness gate. Judge for ablations: a different, larger model.\n"
+                    "- **Textbook-only mode:** no language model at all — verbatim NCERT sentences.")
+
+    with t[5]:
+        st.markdown("#### Findings")
+        st.markdown(
+            "- Grounding works: the full pipeline answers in-syllabus questions from NCERT and declines off-syllabus ones "
+            "(see ablations); an LLM alone answers everything, including what the syllabus does not cover.\n"
+            "- Retrieval quality is the main lever: weak answers trace back to pages without a clean definition.\n"
+            "- Real data: BKT reaches test AUC ≈0.70-0.75 on ASSISTments, typical for this model family.\n"
+            "- Synthetic data: the sequence GAN matched held-out real data far more closely than the simple simulator.\n"
+            "- The adaptive loop estimated student knowledge with ~25% lower error than fixed or random quizzing in simulation.")
+        st.markdown("#### Limitations (honest)")
+        st.markdown(
+            "- No real-student learning study yet — simulation and offline evaluation only.\n"
+            "- Bloom level of generated questions is verified by a model, not yet by human raters.\n"
+            "- Real data is US middle-school maths; Bloom mapping via difficulty is an assumption.\n"
+            "- Corpus covers Grades 3-8 English NCERT; no pre-primary, no Indian languages yet.\n"
+            "- Small evaluation set (36 questions); LLM-as-judge can err.")
+        st.markdown("#### Next steps")
+        st.markdown("1. Pilot: 15-20 students, pre/post test, Brain Check vs plain quiz\n"
+                    "2. Two teachers rate question Bloom levels (inter-rater agreement)\n"
+                    "3. Pre-primary play-based picture/voice version mapped to the Holistic Progress Card\n"
+                    "4. Hindi and regional-language corpus")
+        reps = [ROOT / "reports/rag_ablations.md", ROOT / "reports/cognitive_experiments.md"]
+        for rp in reps:
+            if rp.exists():
+                st.download_button(f"⬇️ {rp.name}", rp.read_text(encoding="utf-8"), file_name=rp.name, key=f"dl_{rp.name}")
 
 
 def pin_gate() -> bool:
@@ -1053,16 +1236,17 @@ def main():
                  + ("The app owner needs to add the AI key in the app settings." if hosted()
                     else "Start the Ollama app, then refresh this page."))
 
-    page = st.segmented_control("Go to", ["💬 Ask", "🧠 Brain Check", "🗺️ My Map", "🏗️ Project"],
-                                default="💬 Ask", key="page", label_visibility="collapsed") or "💬 Ask"
+    st.session_state.setdefault("page", "💬 Ask")
+    page = st.segmented_control("Go to", ["💬 Ask", "🧠 Brain Check", "🗺️ My Map", "📊 Research"],
+                                key="page", label_visibility="collapsed") or "💬 Ask"
     if page == "🧠 Brain Check":
         brain_check(tutor, p)
         return
     if page == "🗺️ My Map":
         learning_map(p)
         return
-    if page == "🏗️ Project":
-        project_page()
+    if page == "📊 Research":
+        research_dashboard()
         return
 
     msgs = st.session_state.messages
