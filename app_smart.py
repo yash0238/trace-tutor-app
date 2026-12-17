@@ -981,11 +981,14 @@ def _ablation_from_checkpoint():
     fp = ROOT / "data/research/ablation_rows.jsonl"
     if not fp.exists():
         return None
-    rows = {v: [] for v in ABL_NAMES}
+    latest = {}
     for line in fp.read_text(encoding="utf-8").splitlines():
         if line.strip():
             r = json.loads(line)
-            rows.setdefault(r["variant"], []).append(r)
+            latest[(r["id"], r["variant"])] = r  # duplicates: keep the last
+    rows = {v: [] for v in ABL_NAMES}
+    for (_, v), r in latest.items():
+        rows.setdefault(v, []).append(r)
     ids = set.intersection(*[{r["id"] for r in rs} for rs in rows.values()]) if all(rows.values()) else set()
     if not ids:
         return None
@@ -1159,8 +1162,13 @@ def research_dashboard():
     with t[5]:
         st.markdown("#### Findings")
         st.markdown(
-            "- Grounding works: the full pipeline answers in-syllabus questions from NCERT and declines off-syllabus ones "
-            "(see ablations); an LLM alone answers everything, including what the syllabus does not cover.\n"
+            "- Grounding trade-off (ablations, phi3, answer-key scoring): the LLM alone was correct on 93% of easy "
+            "in-syllabus questions but answered 100% of off-syllabus ones and nothing was traceable to the textbook. "
+            "Full TRACE: 83% correct, 100% of off-syllabus questions declined, 69% of answer sentences backed by NCERT pages.\n"
+            "- Each stage matters: rerank alone made the model refuse or drift more (67%); the PS-Evidence selector + "
+            "neighbour expansion recovered accuracy (83%) while keeping 100% refusal of off-syllabus questions.\n"
+            "- Textbook-only quoting is fully faithful (100% support) but only 37% complete answers - verbatim sentences "
+            "rarely contain the whole explanation.\n"
             "- Retrieval quality is the main lever: weak answers trace back to pages without a clean definition.\n"
             "- Real data: BKT reaches test AUC ≈0.70-0.75 on ASSISTments, typical for this model family.\n"
             "- Synthetic data: the sequence GAN matched held-out real data far more closely than the simple simulator.\n"
