@@ -404,46 +404,6 @@ def hear(wav_bytes: bytes) -> str:
     return out.get("text", "").strip()
 
 
-def photo_and_voice():
-    import importlib.util
-    voice = importlib.util.find_spec("whisper") is not None  # not installed on the free cloud host
-    title = "📸 Snap a question  ·  🎤 Say it out loud" if voice else "📸 Snap a question"
-    with st.expander(title):
-        c1, c2 = st.columns(2) if voice else (st.container(), None)
-        with c1:
-            img = st.file_uploader("Photo of a question", type=["png", "jpg", "jpeg", "webp"], key="photo")
-            if img is not None and st.session_state.get("photo_id") != img.file_id:
-                with st.spinner("Reading your photo..."):
-                    try:
-                        st.session_state.draft = read_photo(img.getvalue())
-                    except Exception as e:
-                        st.session_state.draft = ""
-                        st.error(f"Couldn't read that photo ({e}).")
-                st.session_state.photo_id = img.file_id
-                if not st.session_state.draft:
-                    st.warning("I couldn't find any words. Try a sharper, closer photo with good light.")
-        if voice:
-          with c2:
-            rec = st.audio_input("Record your question", key="voice")
-            if rec is not None and st.session_state.get("voice_id") != hash(rec.getvalue()):
-                with st.spinner("Listening..."):
-                    try:
-                        st.session_state.draft = hear(rec.getvalue())
-                    except Exception as e:
-                        st.session_state.draft = ""
-                        st.error(f"Couldn't hear that ({e}).")
-                st.session_state.voice_id = hash(rec.getvalue())
-                if not st.session_state.draft:
-                    st.warning("I didn't catch that — try again a little louder?")
-        if st.session_state.get("draft"):
-            q = st.text_area("Here's what I got — fix anything that's wrong:", st.session_state.draft,
-                             key=f"draft_box_{hash(st.session_state.draft)}")
-            if st.button("🚀 Ask this", type="primary"):
-                st.session_state.pending = {"text": q.strip(), "display": q.strip()}
-                st.session_state.draft = ""
-                st.rerun()
-
-
 def speak_button(text: str, key: str):
     """Read aloud using the browser's own speech engine (offline, nothing sent anywhere)."""
     try:
@@ -603,7 +563,7 @@ def render_assistant_extras(m: dict, idx: int, p: dict, is_last: bool):
     if is_last and meta.get("extractive"):
         speak_button(m["content"].replace("📖 **Straight from your textbook:**", "").replace(">", ""), f"tts_{idx}")
     elif is_last:
-        c = st.columns([1.1, 1.1, 1.1, 1])
+        c = st.columns([1.1, 1.1, 1.1, 1, 1])
         if not m.get("quiz") and c[0].button("🎯 Quiz me!", key=f"quiz_{idx}", type="primary", width="stretch"):
             with st.spinner("Making a quiz question just for you..."):
                 qz = get_quiz(meta.get("key", f"k{idx}"), m["content"], meta["grade"], meta["question"])
@@ -620,12 +580,23 @@ def render_assistant_extras(m: dict, idx: int, p: dict, is_last: bool):
                 st.rerun()
         with c[3]:
             speak_button(m["content"], f"tts_{idx}")
+        if not m.get("diagram") and c[4].button("🖼️ Picture", key=f"pic_{idx}", width="stretch",
+                                                  help="Draw this answer as a diagram"):
+            with st.spinner("Drawing your picture..."):
+                gen = load_tutor().generator
+                m["diagram"] = make_diagram(m["content"], meta["question"], gen.backend.complete, gen.config.model)
+            if not m["diagram"]:
+                st.toast("Couldn't draw that one - try another question!", icon="🖼️")
+            st.rerun()
 
 
-def answer_question(tutor, p: dict, text: str, display: str, forced=None, topic=None, use_cache=True):
+def answer_question(tutor, p: dict, text: str, display: str, forced=None, topic=None, use_cache=True,
+                    image=None):
     """Answer `text`. `topic` = the original question when this is a follow-up,
     so later follow-ups/quizzes build on the topic, not on nested templates."""
     with st.chat_message("user", avatar=p["avatar"]):
+        if image:
+            st.image(image, width=220)
         st.markdown(display)
     with st.chat_message("assistant", avatar="🎓"):
         t0 = time.time()
@@ -658,7 +629,7 @@ def answer_question(tutor, p: dict, text: str, display: str, forced=None, topic=
             "sources": [{"label": source_label(b), "text": clean(b.text)} for b in ev],
             "evidence_texts": [b.text for b in ev], "key": f"a{time.time_ns()}",
             "extractive": bool(result.get("extractive"))}
-    st.session_state.messages.append({"role": "user", "content": display})
+    st.session_state.messages.append({"role": "user", "content": display, "image": image})
     st.session_state.messages.append({"role": "assistant", "content": full, "meta": meta})
     if ev and "don't cover that" not in full and not meta["extractive"]:
         prefetch_quiz(meta["key"], full, grade, meta["question"])
@@ -679,6 +650,356 @@ def answer_question(tutor, p: dict, text: str, display: str, forced=None, topic=
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Multimodal input: text + photo + voice in ONE message
+# ----------------------------------------------------------------------------
+def voice_available() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("whisper") is not None or (hosted() and engine_ok())
+
+
+def hear_any(audio_bytes: bytes) -> str:
+    """Speech -> text. Local: offline Whisper. Hosted: Whisper-large-v3-turbo via the same API key."""
+    import importlib.util
+    import os
+    if importlib.util.find_spec("whisper") is not None:
+        return hear(audio_bytes)
+    import requests
+    r = requests.post(
+        os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/") + "/audio/transcriptions",
+        headers={"Authorization": f"Bearer {os.environ.get('GROQ_API_KEY') or os.environ.get('LLM_API_KEY', '')}"},
+        files={"file": ("question.wav", audio_bytes, "audio/wav")},
+        data={"model": "whisper-large-v3-turbo", "language": "en", "response_format": "json"}, timeout=60)
+    r.raise_for_status()
+    return r.json().get("text", "").strip()
+
+
+def combine_inputs(val) -> dict | None:
+    """Merge typed text, a photo (OCR) and a voice note into one question."""
+    typed = (val.text or "").strip() if hasattr(val, "text") else str(val).strip()
+    files = list(getattr(val, "files", None) or [])
+    audio = getattr(val, "audio", None)
+    parts, display, image = [], [], None
+    if audio is not None:
+        with st.spinner("🎤 Listening..."):
+            try:
+                said = hear_any(audio.getvalue())
+            except Exception as e:
+                said = ""
+                st.toast(f"Couldn't hear that ({type(e).__name__})", icon="🎤")
+        if said:
+            parts.append(said)
+            display.append(f"🎤 *\"{said}\"*")
+    if typed:
+        parts.append(typed)
+        display.append(typed)
+    if files:
+        image = files[0].getvalue()
+        with st.spinner("📸 Reading your photo..."):
+            try:
+                seen = read_photo(image)
+            except Exception:
+                seen = ""
+        if seen:
+            parts.append(seen)
+            display.append(f"📸 *I read:* {clean(seen, 200)}")
+        else:
+            st.toast("I couldn't read words in that photo - try a sharper, closer one.", icon="📸")
+    text = " ".join(parts).strip()
+    if not text:
+        return None
+    return {"text": text, "display": "  \n".join(display) or text, "image": image}
+
+
+# ----------------------------------------------------------------------------
+# Picture output: a concept diagram of the answer
+# ----------------------------------------------------------------------------
+def make_diagram(answer_text: str, topic: str, complete, model: str) -> str | None:
+    """Ask the engine for the answer's key ideas as a small graph and return Graphviz DOT."""
+    prompt = (f"Turn this explanation for a child into a simple concept diagram about: {topic}\n"
+              f"\"\"\"{clean(answer_text, 900)}\"\"\"\n"
+              "Use only ideas in the explanation. 4-8 nodes, each max 4 words; edges labelled with 1-3 words "
+              "(e.g. 'needs', 'makes', 'is a', 'causes').\n"
+              'Reply JSON only: {"nodes": ["..."], "edges": [["from", "label", "to"]]}')
+    try:
+        d = json.loads(complete(prompt, model=model, json_mode=True, temperature=0.2, max_tokens=400))
+        nodes = [str(n)[:40] for n in d.get("nodes", [])][:10]
+        edges = [e for e in d.get("edges", []) if isinstance(e, list) and len(e) == 3][:14]
+    except Exception:
+        return None
+    if len(nodes) < 2 or not edges:
+        return None
+    q = lambda s: '"' + str(s).replace('"', "'") + '"'  # noqa: E731
+    palette = ["#FFE08A", "#B8E1FF", "#C8F7C5", "#FFC9DE", "#E0D4FF", "#FFD8B5"]
+    lines = ['digraph G {', 'rankdir=LR; bgcolor="transparent";',
+             'node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=12, color="#555555"];',
+             'edge [fontname="Helvetica", fontsize=10, color="#777777"];']
+    for i, n in enumerate(nodes):
+        lines.append(f'{q(n)} [fillcolor="{palette[i % len(palette)]}"];')
+    for a, lab, b in edges:
+        lines.append(f"{q(a)} -> {q(b)} [label={q(lab)}];")
+    return "\n".join(lines + ["}"])
+
+
+# ----------------------------------------------------------------------------
+# Brain Check: adaptive cognitive-level testing loop
+# ----------------------------------------------------------------------------
+@st.cache_resource
+def cog_assets():
+    from trace_tutor.cognitive import ConceptGraph, load_level_params
+    return (ConceptGraph.load(ROOT / "data/graph/prerequisites.jsonl"),
+            load_level_params(ROOT / "data/cognitive/level_params.json"))
+
+
+LEVEL_PROMPTS = {
+    "remember": "a RECALL question: ask for a fact, name or definition stated in the text",
+    "understand": "an UNDERSTAND question: ask WHY or HOW something happens, or which statement explains the idea",
+    "apply": "an APPLY question: a short new everyday situation (in India) where the child must use the idea",
+    "analyse": "an ANALYSE question: compare two things, find the cause, or spot which statement is wrong and why",
+}
+
+
+def make_level_question(label, level, grade, evidence_text, model, verifier, complete):
+    """One verified multiple-choice question at a given Bloom level, grounded in textbook text."""
+    prompt = (f"You write school quiz questions for a Grade {grade} student in India.\n"
+              f"Topic: {label}\nTextbook text:\n\"\"\"{clean(evidence_text, 1500)}\"\"\"\n"
+              f"Write TWO different multiple-choice questions. Each must be {LEVEL_PROMPTS[level]}.\n"
+              "Rules: answerable from the textbook text plus common sense; exactly ONE correct option; "
+              "3 wrong options clearly false but believable; options max 8 words; simple words; "
+              "never mention tables, figures, activities, pages or 'the text'.\n"
+              'Reply JSON only: {"quizzes": [{"question": "...", "correct": "...", "wrong": ["...", "...", "..."], '
+              '"why": "one short sentence explaining the right answer"}, {...}]}')
+    for attempt in range(2):
+        try:
+            data = json.loads(complete(prompt, model=model, json_mode=True,
+                                       temperature=0.5 + 0.2 * attempt, max_tokens=700))
+            cands = data.get("quizzes", []) if isinstance(data, dict) else []
+        except Exception:
+            continue
+        for d in cands:
+            if not isinstance(d, dict):
+                continue
+            q, correct = str(d.get("question", "")).strip(), str(d.get("correct", "")).strip()
+            wrong = [str(w).strip() for w in d.get("wrong", []) if str(w).strip()][:3]
+            if not q or not correct or len(wrong) != 3 or _QUIZ_BANNED.search(q) \
+                    or correct.lower() in {w.lower() for w in wrong}:
+                continue
+            opts = wrong + [correct]
+            random.shuffle(opts)
+            ans = opts.index(correct)
+            try:
+                check = complete("You are checking a school quiz for mistakes.\n"
+                                 f"Question: {q}\n" + "\n".join(f"{'ABCD'[i]}) {o}" for i, o in enumerate(opts))
+                                 + "\nE) No option is fully correct, OR more than one option is correct\n"
+                                 "Using correct school science and maths, reply with only one letter.\nAnswer:",
+                                 model=verifier, temperature=0, max_tokens=3)
+            except Exception:
+                continue
+            m = re.search(r"[ABCDE]", check.upper())
+            if m and m.group(0) != "E" and "ABCD".index(m.group(0)) == ans:
+                return {"q": q, "options": opts, "answer": ans, "why": str(d.get("why", "")).strip()}
+    return None
+
+
+def _concept_evidence(tutor, con) -> str:
+    from trace_tutor.schema import Query
+    try:
+        ev, _ = tutor._select_evidence(Query(id=f"bc_{time.time_ns()}", text=con.label, grade=con.grade,
+                                             subject=con.subject, query_type="conceptual"))
+        return " ".join(b.text for b in ev)
+    except Exception:
+        return ""
+
+
+def level_bars(sm):
+    from trace_tutor.cognitive import LEVEL_INFO
+    cols = st.columns(4)
+    for col, (lv, v) in zip(cols, sm.level_scores().items()):
+        e, name, desc = LEVEL_INFO[lv]
+        col.metric(f"{e} {name}", f"{int(v * 100)}%", help=f"Can {desc}")
+        col.progress(min(v, 1.0))
+
+
+def brain_check(tutor, p: dict):
+    from trace_tutor.cognitive import LEVEL_INFO, StudentModel
+    graph, lp = cog_assets()
+    sm = StudentModel(lp, p.get("cog"))
+    st.markdown("### 🧠 Brain Check")
+    st.caption("I find your thinking level topic by topic: **Remember → Understand → Apply → Analyse**. "
+               "Get it right and I ask a deeper counter-question; miss it and I explain, then try again.")
+    lvl = sm.cognitive_level()
+    st.markdown(f"**Your thinking level so far:** {LEVEL_INFO[lvl][0] + ' ' + LEVEL_INFO[lvl][1] if lvl else '🌱 just starting'}"
+                f" · {len(sm.history)} questions answered")
+    level_bars(sm)
+    if answer_mode() == "textbook":
+        st.info("Brain Check writes new questions, so it needs Explain mode (switch it on in the sidebar).")
+        return
+    bc = st.session_state.setdefault("bc", {})
+    st.divider()
+
+    if not bc.get("item"):
+        step = sm.next_step(graph, p["grade"])
+        if step is None:
+            st.success("🏆 You've mastered every topic I have for your grade!")
+            return
+        con = graph.concepts[step["concept"]]
+        e, name, desc = LEVEL_INFO[step["level"]]
+        tag = {"counter": "🔁 Counter-question", "remediate": "🧱 Building a base", "retry": "🔄 One more try",
+               "continue": "➡️ Keep going", "new": "✨ New topic"}[step["reason"]]
+        st.markdown(f"**{tag}** — {step['why']}")
+        st.markdown(f'<span class="chip">{con.subject} · Grade {con.grade}</span>'
+                    f'<span class="chip ahead">{con.label}</span><span class="chip">{e} {name}: {desc}</span>',
+                    unsafe_allow_html=True)
+        if st.button("🎯 Ask me!", type="primary", key="bc_go"):
+            with st.spinner(f"Writing a {name.lower()} question about {con.label}..."):
+                gen = tutor.generator
+                item = make_level_question(con.label, step["level"], max(con.grade, 3), _concept_evidence(tutor, con),
+                                           gen.config.model, quiz_verifier(gen.config.model), gen.backend.complete)
+            if item:
+                bc.update(item=item, step=step, result=None)
+            else:
+                st.toast("That one didn't pass my quality check - press again for a fresh question.", icon="🔄")
+            st.rerun()
+        return
+
+    item, step = bc["item"], bc["step"]
+    con = graph.concepts[step["concept"]]
+    e, name, _ = LEVEL_INFO[step["level"]]
+    st.markdown(f'<span class="chip ahead">{con.label}</span><span class="chip">{e} {name}</span>',
+                unsafe_allow_html=True)
+    st.markdown(f"#### {item['q']}")
+    if bc.get("result") is None:
+        pick = st.radio("Your answer", item["options"], index=None, key=f"bc_pick_{hash(item['q'])}",
+                        label_visibility="collapsed")
+        if st.button("✅ Check my answer", type="primary", disabled=pick is None, key="bc_check"):
+            ok = item["options"].index(pick) == item["answer"]
+            before = sm.p(con.id, step["level"])
+            after = sm.update(con.id, step["level"], ok)
+            p["cog"] = sm.to_dict()
+            bc["result"] = {"ok": ok, "pick": pick, "before": before, "after": after}
+            if ok:
+                award(p, 10 + 5 * ["remember", "understand", "apply", "analyse"].index(step["level"]),
+                      f"{name}-level answer!")
+            else:
+                save_profile(p)
+            st.rerun()
+        return
+
+    r = bc["result"]
+    if r["ok"]:
+        st.success(f"🎉 Correct! **{item['options'][item['answer']]}** — {item['why']}")
+    else:
+        st.error(f"Not quite — you picked *{r['pick']}*. The answer is **{item['options'][item['answer']]}**.")
+        if "explain" not in bc:
+            with st.spinner("📖 Let me explain it from your textbook..."):
+                res = tutor.ask_stream(f"{item['q']} Why is the answer '{item['options'][item['answer']]}'?",
+                                       grade=max(con.grade, 3), subject=con.subject, use_cache=False)
+                bc["explain"] = "".join(res["stream"])
+        st.markdown(bc["explain"])
+    st.caption(f"Mastery of {con.label} · {name}: {int(r['before'] * 100)}% → **{int(r['after'] * 100)}%**")
+    if st.button("➡️ Next question", type="primary", key="bc_next"):
+        st.session_state.bc = {}
+        st.rerun()
+
+
+# ----------------------------------------------------------------------------
+# Learning map + project map
+# ----------------------------------------------------------------------------
+def learning_map(p: dict):
+    from trace_tutor.cognitive import LEVEL_INFO, StudentModel
+    graph, lp = cog_assets()
+    sm = StudentModel(lp, p.get("cog"))
+    st.markdown("### 🗺️ My Learning Map")
+    st.caption("Each box is a topic; arrows show what you need first. "
+               "⬜ not tried · 🟥 needs work · 🟨 learning · 🟩 mastered")
+    touched = sm.touched()
+    lines = ['digraph G {', 'rankdir=LR; bgcolor="transparent"; nodesep=0.25; ranksep=0.5;',
+             'node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];']
+    for cid, c in graph.concepts.items():
+        m = sm.concept_mastery(cid)
+        color = "#EEEEEE" if cid not in touched else "#FFB3B3" if m < 0.4 else "#FFE58A" if m < 0.85 else "#A8E6A1"
+        lines.append(f'"{cid}" [label="{c.label}\\nGrade {c.grade}' + (f' · {int(m * 100)}%' if cid in touched else '')
+                     + f'", fillcolor="{color}"];')
+    for b, pres in graph.prereqs.items():
+        for a in pres:
+            lines.append(f'"{a}" -> "{b}";')
+    st.graphviz_chart("\n".join(lines + ["}"]), width="stretch")
+    st.markdown("#### My thinking levels")
+    level_bars(sm)
+    if sm.history:
+        st.markdown("#### Recent Brain Check answers")
+        for h in reversed(sm.history[-8:]):
+            c = graph.concepts.get(h["c"])
+            st.markdown(f"{'✅' if h['ok'] else '❌'} {c.label if c else h['c']} · "
+                        f"{LEVEL_INFO[h['l']][0]} {LEVEL_INFO[h['l']][1]} → mastery {int(h['p'] * 100)}%")
+
+
+ARCH_DOT = """digraph A {
+rankdir=LR; bgcolor="transparent"; compound=true;
+node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, fillcolor="#E8F1FF", color="#7A9CC6"];
+edge [color="#666666", fontname="Helvetica", fontsize=9];
+subgraph cluster_in { label="1 · Multimodal input"; style="rounded,dashed"; color="#999999";
+  T [label="Text"]; P [label="Photo → OCR\\n(Tesseract)"]; V [label="Voice → Whisper"]; }
+subgraph cluster_ret { label="2 · Grounded retrieval (NCERT Gr 3-8, 4,206 bundles)"; style="rounded,dashed"; color="#999999";
+  D [label="Grade & subject\\ndetection"]; H [label="Hybrid search\\nBM25 + MiniLM + RRF"]; R [label="Cross-encoder\\nrerank"];
+  S [label="PS-Evidence selector\\n(roles, grade fit,\\nprerequisites)"]; N [label="Neighbour\\nexpansion"]; }
+subgraph cluster_gen { label="3 · Answer"; style="rounded,dashed"; color="#999999";
+  X [label="Textbook-only\\nextractive"]; G [label="Explain mode\\nLLM on evidence only"]; F [label="Faithfulness gate\\n(semantic support)", fillcolor="#FFF2CC"]; }
+subgraph cluster_cog { label="4 · Cognitive-level testing loop"; style="rounded,dashed"; color="#999999";
+  Q [label="Bloom-level question\\n(generated + cross-model\\nverified)", fillcolor="#E6F7E6"]; K [label="BKT mastery per\\nconcept × level\\n(fitted on real data)", fillcolor="#E6F7E6"];
+  PO [label="Policy: counter-question ↑\\nexplain & retry ↻\\nprerequisite ↓", fillcolor="#E6F7E6"]; KG [label="Knowledge graph\\n(prerequisites)", fillcolor="#E6F7E6"]; }
+T -> D; P -> D; V -> D; D -> H -> R -> S -> N; N -> X; N -> G; X -> F; G -> F;
+F -> Q [label="topic"]; Q -> K [label="score"]; K -> PO; KG -> PO; PO -> Q [label="next item"]; PO -> G [label="tailored\\nexplanation"];
+}"""
+
+
+def project_page():
+    st.markdown("### 🏗️ About TRACE-Tutor — architecture, plan & findings")
+    st.markdown("**TRACE** = *Textbook-grounded Retrieval, Adaptive Cognitive Evaluation*. A tutor for NCERT "
+                "Grades 3-8 whose answers come only from the textbook, and which measures and grows each "
+                "student's thinking level.")
+    st.markdown("#### Architecture")
+    st.graphviz_chart(ARCH_DOT, width="stretch")
+    st.markdown("#### Plan")
+    st.markdown(
+        "| Phase | What | Status |\n|---|---|---|\n"
+        "| 1 | NCERT corpus (Maths + Science, Gr 3-8) → 4,206 evidence bundles | ✅ done |\n"
+        "| 2 | Grounded RAG: hybrid retrieval, rerank, PS-Evidence selection, faithfulness gate | ✅ done |\n"
+        "| 3 | Child-friendly app: XP, badges, streaks, quizzes, read-aloud | ✅ done |\n"
+        "| 4 | Multimodal: text + photo + voice in one message; picture (diagram) answers | ✅ done |\n"
+        "| 5 | Cognitive-level testing loop (Bloom × BKT × knowledge graph) | ✅ done |\n"
+        "| 6 | Real-data knowledge tracing + synthetic students (simulator vs GAN) | ✅ done |\n"
+        "| 7 | Pilot with real students (pre/post test), human rating of question levels | ⏳ next |\n"
+        "| 8 | Pre-primary (age 3-6) play-based version, Holistic Progress Card mapping | 🔭 future |")
+    st.markdown("#### Findings so far")
+    st.markdown(
+        "- **Answer accuracy (16 in-scope questions):** 16/16 correct, subject detected 16/16; "
+        "3/3 out-of-syllabus questions politely declined.\n"
+        "- **Model choice:** phi3 most accurate locally (llama3.2 15/16 with one unsafe answer, qwen2.5 7/16); "
+        "hosted model adds richer teaching structure on the same evidence.\n"
+        "- **Quizzes:** cross-model verification rejects flawed questions; every quiz that passed was correct.\n"
+        "- **Research gap (literature review):** no published adaptive system tracks Bloom-level mastery over a "
+        "prerequisite graph on NCERT content; no AI-tutor trials below secondary school.")
+    rp = ROOT / "data/cognitive/results.json"
+    if rp.exists():
+        r = json.loads(rp.read_text())
+        st.markdown("#### Knowledge tracing & synthetic students (real ASSISTments data)")
+        rows = [f"| {k} | {d['students_train']} | {d['answers_train']:,} | {d['bkt_test']['auc']:.3f} |"
+                for k, d in r["datasets"].items()]
+        st.markdown("| Dataset | Students | Answers | BKT test AUC |\n|---|---|---|---|\n" + "\n".join(rows))
+        f = r["fidelity"]
+        st.markdown("| Synthetic source | Learning-curve error ↓ | Discriminator acc (0.5 ideal) | Train-synthetic→test-real AUC ↑ |\n"
+                    "|---|---|---|---|\n"
+                    f"| BKT simulator | {f['bkt_simulator']['learning_curve_mae']:.3f} | {f['bkt_simulator']['discriminator_accuracy']:.3f} | {f['tstr_auc']['bkt_simulator']:.3f} |\n"
+                    f"| Sequence GAN | {f['gan']['learning_curve_mae']:.3f} | {f['gan']['discriminator_accuracy']:.3f} | {f['tstr_auc']['gan']:.3f} |")
+        g = r["policy"].get("grade_5", {})
+        if g:
+            st.markdown("| Policy (simulated, 40 questions) | True mastery gain ↑ | Estimate error ↓ |\n|---|---|---|\n"
+                        + "\n".join(f"| {k} | {g[k]['true_mastery_gain']:.3f} | {g[k]['estimate_error']:.3f} |"
+                                    for k in ("adaptive", "fixed_order", "random")))
+        st.caption("Simulation evidence only — it shows the loop works as designed; a real-student pilot is the next step.")
+
+
 def pin_gate() -> bool:
     """When TRACE_TUTOR_PIN is set (shared link), ask for it once per session."""
     import hmac
@@ -732,6 +1053,18 @@ def main():
                  + ("The app owner needs to add the AI key in the app settings." if hosted()
                     else "Start the Ollama app, then refresh this page."))
 
+    page = st.segmented_control("Go to", ["💬 Ask", "🧠 Brain Check", "🗺️ My Map", "🏗️ Project"],
+                                default="💬 Ask", key="page", label_visibility="collapsed") or "💬 Ask"
+    if page == "🧠 Brain Check":
+        brain_check(tutor, p)
+        return
+    if page == "🗺️ My Map":
+        learning_map(p)
+        return
+    if page == "🏗️ Project":
+        project_page()
+        return
+
     msgs = st.session_state.messages
     if not msgs:
         st.markdown("#### ✨ Try one of these")
@@ -746,13 +1079,16 @@ def main():
     for i, m in enumerate(msgs):
         if m["role"] == "user":
             with st.chat_message("user", avatar=p["avatar"]):
+                if m.get("image"):
+                    st.image(m["image"], width=220)
                 st.markdown(m["content"])
         else:
             with st.chat_message("assistant", avatar="🎓"):
                 st.markdown(m["content"])
+                if m.get("diagram"):
+                    st.graphviz_chart(m["diagram"])
                 render_assistant_extras(m, i, p, is_last=(i == last_assistant))
 
-    photo_and_voice()
     c1, _ = st.columns([1, 4])
     if c1.button("🎲 Surprise me!", key="surprise", width="stretch", help="Get a random question to explore"):
         subj = random.choice(list(SURPRISE))
@@ -760,14 +1096,17 @@ def main():
         st.session_state.pending = {"text": q, "display": f"🎲 {q}"}
         st.rerun()
 
-    typed = st.chat_input("Ask a question… e.g. Why do plants need sunlight?")
+    voice = voice_available()
+    val = st.chat_input("Type a question · 📎 add a photo" + (" · 🎤 or just say it" if voice else ""),
+                        accept_file=True, file_type=["png", "jpg", "jpeg", "webp"], accept_audio=voice,
+                        key="ask_box")
     pending = st.session_state.pop("pending", None)
-    if typed and typed.strip():
-        pending = {"text": typed.strip(), "display": typed.strip()}
+    if val:
+        pending = combine_inputs(val) or pending
     if pending:
         forced = {"grade": pending["grade"], "subject": pending["subject"]} if "grade" in pending else None
         answer_question(tutor, p, pending["text"], pending["display"], forced,
-                        topic=pending.get("topic"), use_cache=not pending.get("nocache"))
-
+                        topic=pending.get("topic"), use_cache=not pending.get("nocache"),
+                        image=pending.get("image"))
 
 main()

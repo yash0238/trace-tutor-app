@@ -75,7 +75,24 @@ PROMPT_RULES = (
 )
 
 
+PROMPT_RULES_RICH = (
+    "You are an excellent, warm science and maths teacher for Indian school students (NCERT). "
+    "Teach using ONLY the facts in the textbook excerpts below - connect and explain them, "
+    "but never add facts that are not in them.\n"
+    "Write the answer in this layout (markdown, do NOT number the parts):\n"
+    "- First line: a direct answer in one or two sentences, with the key term in **bold**.\n"
+    "- Then **Why / how:** explain the idea step by step in 2-4 short bullets, simple words for the grade.\n"
+    "- Then **Example:** one everyday example a child in India would recognise (from the excerpts, or a "
+    "simple real-life case that illustrates exactly what the excerpts say).\n"
+    "- Then **Remember:** one short line the student can memorise.\n"
+    "Keep it under 170 words. No preamble, notes or disclaimers. Do not mention 'excerpts'.\n"
+    "If the excerpts do not answer the question, reply exactly: "
+    "\"My textbook pages don't cover that yet - try asking it another way!\""
+)
+
+
 class OllamaGenerator:
+    RULES = PROMPT_RULES  # small local models follow the short rule set best
     """
     Generator using Ollama for local model inference.
     
@@ -157,7 +174,7 @@ class OllamaGenerator:
         the main latency cost (~40 tokens/s).
         """
         import re
-        parts = [PROMPT_RULES, "\nTEXTBOOK EXCERPTS:"]
+        parts = [self.RULES, "\nTEXTBOOK EXCERPTS:"]
         for idx, bundle in enumerate(evidence, 1):
             text = re.sub(r"\s+", " ", bundle.text).strip()[:650]
             parts.append(f"[{idx}] {text}")
@@ -204,7 +221,9 @@ class GroqGenerator(OllamaGenerator):
     Used for cloud deployment where no local Ollama exists. Same prompt and
     stop rules as the local generator. Configured by environment variables:
     GROQ_API_KEY (or LLM_API_KEY), LLM_BASE_URL, LLM_MODEL.
+    Larger hosted models get the richer teaching structure.
     """
+    RULES = PROMPT_RULES_RICH
 
     def __init__(self, config: GenerationConfig):
         import os
@@ -236,7 +255,7 @@ class GroqGenerator(OllamaGenerator):
         start = time.time()
         try:
             text = self.complete(self._build_prompt(question, evidence, grade, language),
-                                 temperature=self.config.temperature, max_tokens=self.config.max_tokens)
+                                 temperature=self.config.temperature, max_tokens=max(self.config.max_tokens, 450))
             return text.strip(), {"model": self.config.model, "provider": "groq",
                                   "generation_time": time.time() - start}
         except Exception as e:
@@ -247,13 +266,14 @@ class GroqGenerator(OllamaGenerator):
         import json as _json
         payload = {
             "model": self.config.model, "stream": True,
-            "temperature": self.config.temperature, "max_tokens": self.config.max_tokens,
+            "temperature": self.config.temperature, "max_tokens": max(self.config.max_tokens, 450),
             "top_p": self.config.top_p, "stop": STOP_SEQUENCES[:4],  # API allows 4
             "messages": [{"role": "user", "content": self._build_prompt(question, evidence, grade, language)}],
         }
         try:
             with self._post(payload, stream=True) as r:
                 r.raise_for_status()
+                r.encoding = "utf-8"  # SSE has no charset header
                 for line in r.iter_lines(decode_unicode=True):
                     if not line or not line.startswith("data:"):
                         continue
